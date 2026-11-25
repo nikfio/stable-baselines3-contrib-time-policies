@@ -1,4 +1,5 @@
-from typing import Any, Type
+import math
+from typing import Any, Sequence, Type
 
 import numpy as np
 import torch as th
@@ -696,6 +697,78 @@ def _resolve_activation_fn(
     return activation_fn
 
 
+class PerFeatureLinear(nn.Module):
+    """Batched per-feature linear projection for transposed tensors (B, F, C, H)."""
+
+    def __init__(self, num_features: int, in_features: int, out_features: int) -> None:
+        super().__init__()
+        self.num_features = int(num_features)
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.weight = nn.Parameter(
+            th.empty(self.num_features, self.in_features, self.out_features)
+        )
+        self.bias = nn.Parameter(th.empty(self.num_features, self.out_features))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        bound = 1.0 / math.sqrt(self.in_features) if self.in_features > 0 else 0.0
+        for f_idx in range(self.num_features):
+            tmp = th.empty(self.out_features, self.in_features)
+            nn.init.kaiming_uniform_(tmp, a=math.sqrt(5))
+            self.weight.data[f_idx].copy_(tmp.t())
+        nn.init.uniform_(self.bias, -bound, bound)
+
+    def forward(self, x: th.Tensor) -> th.Tensor:
+        proj = th.einsum("bfch,fho->bfco", x, self.weight)
+        return proj + self.bias.view(1, self.num_features, 1, self.out_features)
+
+
+class PerFeatureLayerNorm(nn.Module):
+    """Per-feature affine LayerNorm over the trailing embedding dimension."""
+
+    def __init__(self, num_features: int, normalized_dim: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.num_features = int(num_features)
+        self.normalized_dim = int(normalized_dim)
+        self.eps = float(eps)
+        self.weight = nn.Parameter(th.ones(1, self.num_features, 1, self.normalized_dim))
+        self.bias = nn.Parameter(th.zeros(1, self.num_features, 1, self.normalized_dim))
+
+    def forward(self, x: th.Tensor) -> th.Tensor:
+        x_fp32 = x.float()
+        mean = x_fp32.mean(dim=-1, keepdim=True)
+        var = x_fp32.var(dim=-1, unbiased=False, keepdim=True)
+        normed = (x_fp32 - mean) * th.rsqrt(var + self.eps)
+        return normed.to(dtype=x.dtype) * self.weight + self.bias
+
+
+class PerFeatureFC(nn.Module):
+    """Per-feature temporal projection stack for transposed TimeCNN inputs (B, F, C, H)."""
+
+    def __init__(
+        self,
+        num_features: int,
+        in_features: int,
+        fc_layers: list[int],
+        use_layer_norm: bool = False,
+        act_cls: Type[nn.Module] = nn.ReLU,
+    ) -> None:
+        super().__init__()
+        modules: list[nn.Module] = []
+        curr = int(in_features)
+        for out_features in fc_layers:
+            modules.append(PerFeatureLinear(num_features, curr, out_features))
+            if use_layer_norm:
+                modules.append(PerFeatureLayerNorm(num_features, out_features))
+            modules.append(act_cls())
+            curr = int(out_features)
+        self.net = nn.Sequential(*modules)
+
+    def forward(self, x: th.Tensor) -> th.Tensor:
+        return self.net(x)
+
+
 class TimeCNN(BaseFeaturesExtractor):
     """
     2D CNN Features Extractor for time-series / windowed observations.
@@ -713,6 +786,8 @@ class TimeCNN(BaseFeaturesExtractor):
         enable_fc: bool = True,
         use_layer_norm: bool = False,
         activation_fn: Type[nn.Module] | str = nn.ReLU,
+        per_feature_fc: bool = False,
+        feature_dropout_p: float = 0.0,
     ):
         if isinstance(observation_space, spaces.Dict):
             assert "market" in observation_space.spaces, (
@@ -754,23 +829,46 @@ class TimeCNN(BaseFeaturesExtractor):
 
         self.is_transposed = is_transposed
         self.enable_fc = enable_fc
-        
+        self.num_features = num_features
+        self.per_feature_fc = bool(per_feature_fc)
+        self.feature_dropout_p = float(feature_dropout_p)
+
+        if not (0.0 <= self.feature_dropout_p < 1.0):
+            raise ValueError(
+                f"feature_dropout_p must be in [0.0, 1.0), got {self.feature_dropout_p}"
+            )
+        if self.per_feature_fc and (not is_transposed or not enable_fc):
+            raise ValueError(
+                "per_feature_fc=True requires transposed layout (num_features < horizon_backward) "
+                "and enable_fc=True."
+            )
+
         # Fully connected stage
-        fc_seq = None
+        fc_seq: nn.Module | None = None
         if enable_fc:
             if fc_layers is None:
                 fc_layers = [64]
-                
-            fc_modules: list[nn.Module] = []
-            current_features = horizon_backward if is_transposed else num_features
-            for out_features in fc_layers:
-                fc_modules.append(nn.Linear(current_features, out_features))
-                if self.use_layer_norm:
-                    fc_modules.append(nn.LayerNorm(out_features))
-                fc_modules.append(act_cls())
-                current_features = out_features
-            fc_seq = nn.Sequential(*fc_modules)
-            current_channels = current_features
+
+            if self.per_feature_fc:
+                fc_seq = PerFeatureFC(
+                    num_features=num_features,
+                    in_features=horizon_backward,
+                    fc_layers=fc_layers,
+                    use_layer_norm=self.use_layer_norm,
+                    act_cls=act_cls,
+                )
+                current_channels = fc_layers[-1]
+            else:
+                fc_modules: list[nn.Module] = []
+                current_features = horizon_backward if is_transposed else num_features
+                for out_features in fc_layers:
+                    fc_modules.append(nn.Linear(current_features, out_features))
+                    if self.use_layer_norm:
+                        fc_modules.append(nn.LayerNorm(out_features))
+                    fc_modules.append(act_cls())
+                    current_features = out_features
+                fc_seq = nn.Sequential(*fc_modules)
+                current_channels = current_features
         else:
             current_channels = num_features
         
@@ -836,6 +934,10 @@ class TimeCNN(BaseFeaturesExtractor):
         
         self.is_transposed = is_transposed
         self.enable_fc = enable_fc
+        self.num_features = num_features
+        self.per_feature_fc = bool(per_feature_fc)
+        self.feature_dropout_p = float(feature_dropout_p)
+        self.register_buffer("_feature_mask", None, persistent=False)
         self.fc_stage = fc_seq
         self.cnn = cnn_seq
         if features_dim is None:
@@ -847,6 +949,61 @@ class TimeCNN(BaseFeaturesExtractor):
             proj_layers.append(act_cls())
             self.linear = nn.Sequential(*proj_layers)
 
+    def set_feature_mask(
+        self, mask: Sequence[float] | np.ndarray | th.Tensor | None
+    ) -> None:
+        """Set or clear a non-persistent runtime feature mask of shape (num_features,)."""
+        if mask is None:
+            self._feature_mask = None
+            return
+        mask_t = th.as_tensor(mask, dtype=th.float32).detach().clone()
+        if mask_t.ndim != 1 or mask_t.shape[0] != self.num_features:
+            raise ValueError(
+                f"Expected 1D feature mask of length {self.num_features}, got shape {tuple(mask_t.shape)}"
+            )
+        self._feature_mask = mask_t
+
+    def clear_feature_mask(self) -> None:
+        """Clear any active runtime feature mask."""
+        self._feature_mask = None
+
+    def get_feature_mask(self) -> th.Tensor | None:
+        """Return a copy of the current runtime feature mask (num_features,) or None."""
+        if self._feature_mask is None:
+            return None
+        return self._feature_mask.detach().clone()
+
+    def _apply_feature_gates(self, x: th.Tensor, feature_dim: int) -> th.Tensor:
+        """Apply optional training single-feature dropout and runtime eval mask."""
+        out = x
+        if self.training and self.feature_dropout_p > 0.0 and self.num_features > 1:
+            batch_size = out.shape[0]
+            drop_trigger = th.rand(batch_size, device=out.device) < self.feature_dropout_p
+            if drop_trigger.any():
+                drop_idx = th.randint(
+                    0, self.num_features, (batch_size,), device=out.device
+                )
+                scale = float(self.num_features) / float(self.num_features - 1)
+                gate = th.ones(
+                    (batch_size, self.num_features), device=out.device, dtype=out.dtype
+                )
+                trig_rows = th.nonzero(drop_trigger, as_tuple=False).squeeze(-1)
+                gate[trig_rows] = scale
+                gate[trig_rows, drop_idx[trig_rows]] = 0.0
+                view_shape = [1] * out.ndim
+                view_shape[0] = batch_size
+                view_shape[feature_dim] = self.num_features
+                out = out * gate.view(*view_shape)
+
+        if self._feature_mask is not None:
+            view_shape = [1] * out.ndim
+            view_shape[feature_dim] = self.num_features
+            mask = self._feature_mask.to(device=out.device, dtype=out.dtype).view(
+                *view_shape
+            )
+            out = out * mask
+        return out
+
     def forward(self, observations: th.Tensor | dict[str, th.Tensor]) -> th.Tensor:
         if isinstance(observations, dict):
             market_obs = observations["market"]
@@ -857,13 +1014,19 @@ class TimeCNN(BaseFeaturesExtractor):
         # Use PyTorch gradient checkpointing during training to avoid CUDA OOM.
         def _forward_helper(obs: th.Tensor) -> th.Tensor:
             if self.fc_stage is not None:
-                fc_out = self.fc_stage(obs)
+                if self.is_transposed:
+                    fc_out = self.fc_stage(obs)
+                    fc_out = self._apply_feature_gates(fc_out, feature_dim=1)
+                else:
+                    gated_obs = self._apply_feature_gates(obs, feature_dim=3)
+                    fc_out = self.fc_stage(gated_obs)
                 cnn_input = fc_out.permute(0, 3, 1, 2)
             else:
                 if self.is_transposed:
-                    cnn_input = obs
+                    cnn_input = self._apply_feature_gates(obs, feature_dim=1)
                 else:
-                    cnn_input = obs.permute(0, 3, 1, 2)
+                    gated_obs = self._apply_feature_gates(obs, feature_dim=3)
+                    cnn_input = gated_obs.permute(0, 3, 1, 2)
             return self.cnn(cnn_input)
 
         if self.training and th.is_grad_enabled():

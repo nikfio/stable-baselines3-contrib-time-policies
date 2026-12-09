@@ -1,4 +1,7 @@
 import os
+import pickle
+import unittest
+from unittest.mock import patch
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
@@ -351,3 +354,114 @@ def test_recurrent_replay_buffer_multi_env_batch_size():
     assert sample["dones"].shape == (batch_size, seq_len, 1)
     assert sample["episode_starts"].shape == (batch_size, seq_len, 1)
     assert sample["next_action_masks"].shape == (batch_size, seq_len, 4)
+
+
+class TestRecurrentReplayBufferDevice(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dict_obs_space = spaces.Dict({
+            "market": spaces.Box(low=-1.0, high=1.0, shape=(4, 5, 3), dtype=np.float32),
+            "portfolio": spaces.Box(low=0.0, high=1.0, shape=(5,), dtype=np.float32),
+        })
+        cls.box_obs_space = spaces.Box(low=-1.0, high=1.0, shape=(4, 5, 3), dtype=np.float32)
+        cls.act_space = spaces.Discrete(4)
+
+    @classmethod
+    def tearDownClass(cls):
+        pass
+
+    def test_tensor_storage_dict_and_box_with_pickle_roundtrip(self):
+        for opt_mem in (False, True):
+            buf = RecurrentReplayBuffer(
+                buffer_size=80,
+                observation_space=self.dict_obs_space,
+                action_space=self.act_space,
+                sequence_length=4,
+                n_envs=2,
+                optimize_memory_usage=opt_mem,
+                storage_dtype="float16",
+                buffer_device="cpu",
+                use_tensor_storage=True,
+            )
+            self.assertTrue(buf.use_tensor_storage)
+            self.assertIsInstance(buf.observations["market"], th.Tensor)
+            self.assertEqual(buf.observations["market"].dtype, th.float16)
+            self.assertEqual(buf.observations["portfolio"].dtype, th.float32)
+            if opt_mem:
+                self.assertIsNone(buf.next_observations)
+            else:
+                self.assertIsInstance(buf.next_observations["market"], th.Tensor)
+
+            for _ in range(15):
+                obs = {
+                    "market": np.random.randn(2, 4, 5, 3).astype(np.float32),
+                    "portfolio": np.random.randn(2, 5).astype(np.float32),
+                }
+                next_obs = {
+                    "market": np.random.randn(2, 4, 5, 3).astype(np.float32),
+                    "portfolio": np.random.randn(2, 5).astype(np.float32),
+                }
+                actions = np.random.randint(0, 4, size=(2, 1))
+                rewards = np.random.randn(2).astype(np.float32)
+                dones = np.zeros(2, dtype=bool)
+                infos = [{"action_mask": [True, True, True, False]}, {"action_mask": [False, False, True, True]}]
+                buf.add(obs, next_obs, actions, rewards, dones, infos)
+
+            sample = buf.sample(batch_size=4)
+            self.assertEqual(sample["observations"]["market"].shape, (4, 4, 4, 5, 3))
+            self.assertEqual(sample["observations"]["market"].dtype, th.float32)
+            self.assertEqual(sample["next_observations"]["market"].dtype, th.float32)
+            self.assertEqual(sample["next_action_masks"].dtype, th.bool)
+
+            # Pickle round-trip preserves tensors portably on CPU
+            restored = pickle.loads(pickle.dumps(buf))
+            self.assertEqual(restored.buffer_device, th.device("cpu"))
+            restored_sample = restored.sample(batch_size=2)
+            self.assertEqual(restored_sample["observations"]["market"].shape, (2, 4, 4, 5, 3))
+
+            # .to("cpu") converts tensor storage back to standard NumPy arrays
+            restored.to("cpu")
+            self.assertFalse(restored.use_tensor_storage)
+            self.assertIsInstance(restored.observations["market"], np.ndarray)
+
+    def test_auto_buffer_device_vram_gating(self):
+        buf = RecurrentReplayBuffer(
+            buffer_size=80,
+            observation_space=self.box_obs_space,
+            action_space=self.act_space,
+            sequence_length=4,
+            n_envs=2,
+            storage_dtype="float16",
+            buffer_device="cpu",
+        )
+        buf.device = th.device("cuda:0")
+
+        with patch("torch.cuda.is_available", return_value=True), \
+             patch("torch.cuda.mem_get_info", return_value=(40 * 1024**3, 48 * 1024**3)):
+            self.assertEqual(buf._resolve_buffer_device("auto"), th.device("cuda:0"))
+
+        with patch("torch.cuda.is_available", return_value=True), \
+             patch("torch.cuda.mem_get_info", return_value=(1 * 1024**3, 8 * 1024**3)):
+            self.assertEqual(buf._resolve_buffer_device("auto"), th.device("cpu"))
+
+    def test_ddrqn_accepts_replay_buffer_device_and_optimize_memory_usage(self):
+        env = DummyDict4ActionEnv()
+        model = DDRQN(
+            policy=TimeCnnLstmDdrqnPolicy,
+            env=env,
+            buffer_size=120,
+            learning_starts=12,
+            batch_size=4,
+            train_freq=4,
+            gradient_steps=1,
+            sequence_length=4,
+            burn_in_steps=2,
+            replay_buffer_storage_dtype="float16",
+            replay_buffer_device="auto",
+            optimize_memory_usage=True,
+            device="cpu",
+            seed=7,
+        )
+        self.assertEqual(model.replay_buffer.buffer_device, th.device("cpu"))
+        self.assertTrue(model.replay_buffer.optimize_memory_usage)
+        model.learn(total_timesteps=24)

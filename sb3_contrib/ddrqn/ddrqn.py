@@ -90,6 +90,8 @@ class DDRQN(OffPolicyAlgorithm):
         burn_in_steps: int = 4,
         n_steps: int = 1,
         replay_buffer_storage_dtype: str = "float32",
+        replay_buffer_device: Union[th.device, str] = "cpu",
+        optimize_memory_usage: bool = False,
         stats_window_size: int = 100,
         tensorboard_log: Optional[str] = None,
         policy_kwargs: Optional[dict[str, Any]] = None,
@@ -101,6 +103,7 @@ class DDRQN(OffPolicyAlgorithm):
         resolved_n_steps = max(1, int(n_steps))
         self.n_steps = resolved_n_steps
         self.replay_buffer_storage_dtype = str(replay_buffer_storage_dtype)
+        self.replay_buffer_device = replay_buffer_device
         # We need a custom replay buffer that returns sequences with enough
         # lookahead steps to compute exact n-step TD targets
         replay_buffer_kwargs = {
@@ -108,6 +111,7 @@ class DDRQN(OffPolicyAlgorithm):
                 sequence_length + burn_in_steps + max(0, resolved_n_steps - 1)
             ),
             "storage_dtype": self.replay_buffer_storage_dtype,
+            "buffer_device": self.replay_buffer_device,
         }
 
         super().__init__(
@@ -124,6 +128,7 @@ class DDRQN(OffPolicyAlgorithm):
             action_noise=None,
             replay_buffer_class=RecurrentReplayBuffer,
             replay_buffer_kwargs=replay_buffer_kwargs,
+            optimize_memory_usage=optimize_memory_usage,
             policy_kwargs=policy_kwargs,
             stats_window_size=stats_window_size,
             tensorboard_log=tensorboard_log,

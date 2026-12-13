@@ -22,7 +22,12 @@ from stable_baselines3.common.utils import (
 from stable_baselines3.common.vec_env import VecEnv
 
 from sb3_contrib.ddrqn.buffers import RecurrentReplayBuffer
-from sb3_contrib.ddrqn.policies import TimeCnnLstmDdrqnPolicy
+from sb3_contrib.ddrqn.policies import (
+    DdrqnFiLMPolicy,
+    DdrqnGTrXLPolicy,
+    DdrqnxLSTMPolicy,
+    TimeCnnLstmDdrqnPolicy,
+)
 
 SelfDDRQN = TypeVar("SelfDDRQN", bound="DDRQN")
 
@@ -64,6 +69,10 @@ class DDRQN(OffPolicyAlgorithm):
     """
     policy_aliases: ClassVar[dict[str, type[BasePolicy]]] = {
         "TimeCnnLstmDdrqnPolicy": TimeCnnLstmDdrqnPolicy,
+        "DdrqnFiLM": DdrqnFiLMPolicy,
+        "DdrqnGTrXL": DdrqnGTrXLPolicy,
+        "DdrqnxLSMT": DdrqnxLSTMPolicy,
+        "DdrqnxLSTM": DdrqnxLSTMPolicy,
     }
 
     def __init__(
@@ -249,14 +258,8 @@ class DDRQN(OffPolicyAlgorithm):
 
         # Initialize or maintain LSTM states
         if self._last_lstm_states is None:
-            shape = (
-                self.policy.n_lstm_layers,
-                env.num_envs,
-                self.policy.lstm_hidden_size,
-            )
-            self._last_lstm_states = (
-                np.zeros(shape, dtype=np.float32),
-                np.zeros(shape, dtype=np.float32),
+            self._last_lstm_states = self.policy.init_recurrent_state(
+                env.num_envs, as_numpy=True
             )
 
         if self._last_action_masks is None:
@@ -432,15 +435,9 @@ class DDRQN(OffPolicyAlgorithm):
             flat_episode_starts = replay_data["episode_starts"].view(-1, 1)
             flat_next_episode_starts = replay_data["dones"].view(-1, 1)
 
-            # Initialize initial LSTM states to 0 for training step
-            state_shape = (
-                self.policy.n_lstm_layers,
-                curr_batch_size,
-                self.policy.lstm_hidden_size,
-            )
-            lstm_states = (
-                th.zeros(*state_shape, device=self.device),
-                th.zeros(*state_shape, device=self.device),
+            # Initialize initial recurrent states to default for training step
+            lstm_states = self.policy.init_recurrent_state(
+                curr_batch_size, as_numpy=False
             )
 
             # Forward pass: current Q-values
@@ -457,9 +454,8 @@ class DDRQN(OffPolicyAlgorithm):
 
             # Compute TD Target (Double DQN / Target network evaluation)
             with th.no_grad():
-                target_lstm_states = (
-                    th.zeros(*state_shape, device=self.device),
-                    th.zeros(*state_shape, device=self.device),
+                target_lstm_states = self.policy.init_recurrent_state(
+                    curr_batch_size, as_numpy=False
                 )
 
                 # Q-values from target network

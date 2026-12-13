@@ -29,6 +29,7 @@ class RecurrentReplayBuffer(ReplayBuffer):
         storage_dtype: str = "float32",
         buffer_device: th.device | str = "cpu",
         use_tensor_storage: Optional[bool] = None,
+        vram_headroom_bytes: Optional[int] = None,
     ):
         self.is_dict_obs = isinstance(observation_space, spaces.Dict)
         self.storage_dtype_str = str(storage_dtype).lower()
@@ -72,6 +73,11 @@ class RecurrentReplayBuffer(ReplayBuffer):
         self.sequence_length = sequence_length
         self.n_actions = int(action_space.n) if isinstance(action_space, spaces.Discrete) else 1
         self.requested_buffer_device = req_dev_str
+        self.vram_headroom_bytes = (
+            max(AUTO_GPU_VRAM_SAFETY_MARGIN_BYTES, int(vram_headroom_bytes))
+            if vram_headroom_bytes is not None
+            else AUTO_GPU_VRAM_SAFETY_MARGIN_BYTES
+        )
         self.buffer_device = self._resolve_buffer_device(buffer_device)
         self.use_tensor_storage = (
             bool(use_tensor_storage)
@@ -112,7 +118,7 @@ class RecurrentReplayBuffer(ReplayBuffer):
                     free_vram, _ = th.cuda.mem_get_info(self.device)
                 except Exception:
                     free_vram = 0
-                required = self._estimate_buffer_bytes() + AUTO_GPU_VRAM_SAFETY_MARGIN_BYTES
+                required = self._estimate_buffer_bytes() + self.vram_headroom_bytes
                 if free_vram >= required:
                     return self.device
             return th.device("cpu")

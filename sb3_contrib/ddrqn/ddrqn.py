@@ -113,14 +113,26 @@ class DDRQN(OffPolicyAlgorithm):
         self.n_steps = resolved_n_steps
         self.replay_buffer_storage_dtype = str(replay_buffer_storage_dtype)
         self.replay_buffer_device = replay_buffer_device
+        seq_total = int(sequence_length) + int(burn_in_steps) + max(0, resolved_n_steps - 1)
+        policy_name = (
+            policy if isinstance(policy, str) else getattr(policy, "__name__", str(policy))
+        ).lower()
+        is_multiscale = any(tok in policy_name for tok in ("film", "gtrxl", "xlstm"))
+        conv_channels = float(
+            ((policy_kwargs or {}).get("features_extractor_kwargs") or {}).get("conv_channels", 64)
+        )
+        base_bptt_gb = (38.0 if is_multiscale else 20.0) * (max(1, int(batch_size)) / 64.0) * (max(1, seq_total) / 98.0)
+        if is_multiscale:
+            base_bptt_gb *= max(0.5, conv_channels / 64.0)
+        vram_headroom_bytes = int(max(8.0, base_bptt_gb + 3.0) * (1024 ** 3))
+
         # We need a custom replay buffer that returns sequences with enough
         # lookahead steps to compute exact n-step TD targets
         replay_buffer_kwargs = {
-            "sequence_length": (
-                sequence_length + burn_in_steps + max(0, resolved_n_steps - 1)
-            ),
+            "sequence_length": seq_total,
             "storage_dtype": self.replay_buffer_storage_dtype,
             "buffer_device": self.replay_buffer_device,
+            "vram_headroom_bytes": vram_headroom_bytes,
         }
 
         super().__init__(

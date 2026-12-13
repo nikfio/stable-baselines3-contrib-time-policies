@@ -444,6 +444,13 @@ class TestRecurrentReplayBufferDevice(unittest.TestCase):
              patch("torch.cuda.mem_get_info", return_value=(1 * 1024**3, 8 * 1024**3)):
             self.assertEqual(buf._resolve_buffer_device("auto"), th.device("cpu"))
 
+        # Higher learner headroom (e.g. DdrqnFiLM ~41 GiB + ~7 GiB buffer) forces CPU fallback on 47 GiB GPUs
+        buf.vram_headroom_bytes = 41 * (1024 ** 3)
+        with patch("torch.cuda.is_available", return_value=True), \
+             patch("torch.cuda.mem_get_info", return_value=(47 * 1024**3, 48 * 1024**3)), \
+             patch.object(buf, "_estimate_buffer_bytes", return_value=7 * 1024**3):
+            self.assertEqual(buf._resolve_buffer_device("auto"), th.device("cpu"))
+
     def test_ddrqn_accepts_replay_buffer_device_and_optimize_memory_usage(self):
         env = DummyDict4ActionEnv()
         model = DDRQN(

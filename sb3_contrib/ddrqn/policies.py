@@ -59,42 +59,82 @@ class _CausalTimeframeStream(nn.Module):
         self,
         num_features: int,
         seq_len: int,
-        conv_channels: int,
-        token_dim: int,
-        act_cls: Type[nn.Module],
+        conv_channels: int | Sequence[int] = 64,
+        token_dim: int = 128,
+        act_cls: Type[nn.Module] = nn.SiLU,
+        dilations: Optional[Sequence[int]] = None,
+        kernel_size: int = 3,
     ) -> None:
         super().__init__()
-        c_hidden = int(conv_channels)
+        k_size = int(kernel_size)
+        if k_size < 1:
+            raise ValueError(f"kernel_size must be >= 1, got {k_size}")
+
+        if isinstance(conv_channels, (list, tuple)):
+            ch_list = [int(c) for c in conv_channels]
+            if len(ch_list) == 0 or any(c <= 0 for c in ch_list):
+                raise ValueError(
+                    f"conv_channels sequence must be non-empty with positive widths, got {conv_channels}"
+                )
+            if dilations is not None:
+                dil_list = [int(d) for d in dilations]
+                if len(dil_list) != len(ch_list) or any(d <= 0 for d in dil_list):
+                    raise ValueError(
+                        f"dilations ({dilations}) must be positive and match conv_channels length ({len(ch_list)})"
+                    )
+            else:
+                base = 3 if seq_len > 1000 else 2
+                dil_list = [base ** idx for idx in range(len(ch_list))]
+            stem_ch = ch_list[0]
+            block_specs = list(zip(ch_list, dil_list, strict=True))
+        else:
+            c_scalar = int(conv_channels)
+            if c_scalar <= 0:
+                raise ValueError(f"conv_channels must be > 0, got {conv_channels}")
+            if dilations is not None:
+                dil_list = [int(d) for d in dilations]
+                if len(dil_list) == 0 or any(d <= 0 for d in dil_list):
+                    raise ValueError(
+                        f"dilations must be non-empty with positive integers, got {dilations}"
+                    )
+            elif seq_len > 1000:
+                dil_list = [1, 3, 9]
+            elif seq_len > 200:
+                dil_list = [1, 2, 4]
+            else:
+                dil_list = [1, 2]
+            stem_ch = c_scalar
+            block_specs = [(c_scalar, d) for d in dil_list]
+
         layers: list[nn.Module] = []
         in_ch = int(num_features)
 
         if seq_len > 1000:
-            layers.append(_CausalConv1d(in_ch, c_hidden, kernel_size=8, stride=4))
-            layers.append(_ChannelLayerNorm(c_hidden))
+            layers.append(_CausalConv1d(in_ch, stem_ch, kernel_size=8, stride=4))
+            layers.append(_ChannelLayerNorm(stem_ch))
             layers.append(act_cls())
-            in_ch = c_hidden
-            dilations = (1, 3, 9)
+            in_ch = stem_ch
         elif seq_len > 200:
-            layers.append(_CausalConv1d(in_ch, c_hidden, kernel_size=4, stride=2))
-            layers.append(_ChannelLayerNorm(c_hidden))
+            layers.append(_CausalConv1d(in_ch, stem_ch, kernel_size=4, stride=2))
+            layers.append(_ChannelLayerNorm(stem_ch))
             layers.append(act_cls())
-            in_ch = c_hidden
-            dilations = (1, 2, 4)
-        else:
-            dilations = (1, 2)
+            in_ch = stem_ch
 
-        for d in dilations:
+        for out_ch, d in block_specs:
             layers.append(
-                _CausalConv1d(in_ch, c_hidden, kernel_size=3, dilation=d)
+                _CausalConv1d(in_ch, out_ch, kernel_size=k_size, dilation=d)
             )
-            layers.append(_ChannelLayerNorm(c_hidden))
+            layers.append(_ChannelLayerNorm(out_ch))
             layers.append(act_cls())
-            in_ch = c_hidden
+            in_ch = out_ch
 
+        last_ch = in_ch
+        self.out_channels = last_ch
+        self.dilations = tuple(d for _, d in block_specs)
         self.net = nn.Sequential(*layers)
-        self.attn_score = nn.Linear(c_hidden, 1)
+        self.attn_score = nn.Linear(last_ch, 1)
         self.proj = nn.Sequential(
-            nn.Linear(c_hidden * 2, int(token_dim)),
+            nn.Linear(last_ch * 2, int(token_dim)),
             nn.LayerNorm(int(token_dim)),
             act_cls(),
         )
@@ -124,10 +164,12 @@ class MultiScaleTimeframeExtractor(BaseFeaturesExtractor):
         observation_space: spaces.Space,
         features_dim: int = 128,
         token_dim: int = 128,
-        conv_channels: int = 64,
+        conv_channels: int | Sequence[int] = 64,
         timeframe_candle_counts: Optional[Sequence[int]] = None,
         use_layer_norm: bool = True,
         activation_fn: Type[nn.Module] | str = nn.SiLU,
+        dilations: Optional[Sequence[int]] = None,
+        kernel_size: int = 3,
     ) -> None:
         super().__init__(observation_space, int(features_dim))
         if isinstance(observation_space, spaces.Dict):
@@ -154,7 +196,15 @@ class MultiScaleTimeframeExtractor(BaseFeaturesExtractor):
         self.num_candles = int(num_candles)
         self.horizon_backward = int(horizon_backward)
         self.token_dim = int(token_dim)
-        self.conv_channels = int(conv_channels)
+        self.conv_channels: int | tuple[int, ...] = (
+            tuple(int(c) for c in conv_channels)
+            if isinstance(conv_channels, (list, tuple))
+            else int(conv_channels)
+        )
+        self.dilations: Optional[tuple[int, ...]] = (
+            tuple(int(d) for d in dilations) if dilations is not None else None
+        )
+        self.kernel_size = int(kernel_size)
         self.use_layer_norm = bool(use_layer_norm)
         act_cls = _resolve_activation_fn(activation_fn)
 
@@ -180,6 +230,8 @@ class MultiScaleTimeframeExtractor(BaseFeaturesExtractor):
                     conv_channels=self.conv_channels,
                     token_dim=self.token_dim,
                     act_cls=act_cls,
+                    dilations=self.dilations,
+                    kernel_size=self.kernel_size,
                 )
             )
             cursor += cnt
@@ -1514,3 +1566,49 @@ class DdrqnxLSTMPolicy(TimeCnnLstmDdrqnPolicy):
 
     def _q_net_class(self) -> Type[DdrqnQNetwork]:
         return DdrqnxLSTMQNetwork
+
+
+class CausalCnnLstmDdrqnPolicy(TimeCnnLstmDdrqnPolicy):
+    """
+    CausalCnnLstmDdrqnPolicy: Per-timeframe causal 1D dilated CNN extractor
+    (MultiScaleTimeframeExtractor) paired directly with fused CuDNN nn.LSTM
+    and Dueling Q-heads (DdrqnQNetwork).
+    """
+
+    def __init__(
+        self,
+        observation_space: spaces.Space,
+        action_space: spaces.Discrete,
+        lr_schedule: Schedule,
+        features_extractor_class: Type[
+            BaseFeaturesExtractor
+        ] = MultiScaleTimeframeExtractor,
+        features_extractor_kwargs: Optional[dict[str, Any]] = None,
+        optimizer_class: Type[th.optim.Optimizer] = th.optim.AdamW,
+        optimizer_kwargs: Optional[dict[str, Any]] = None,
+        lstm_hidden_size: int = 128,
+        n_lstm_layers: int = 2,
+        val_head_arch: list[int] = [128, 64],
+        adv_head_arch: list[int] = [128, 64],
+        use_layer_norm: bool = True,
+        activation_fn: Type[nn.Module] | str = nn.SiLU,
+        regime_embed_dim: int = 32,
+        **extra_q_net_kwargs: Any,
+    ) -> None:
+        super().__init__(
+            observation_space=observation_space,
+            action_space=action_space,
+            lr_schedule=lr_schedule,
+            features_extractor_class=features_extractor_class,
+            features_extractor_kwargs=features_extractor_kwargs,
+            optimizer_class=optimizer_class,
+            optimizer_kwargs=optimizer_kwargs,
+            lstm_hidden_size=lstm_hidden_size,
+            n_lstm_layers=n_lstm_layers,
+            val_head_arch=val_head_arch,
+            adv_head_arch=adv_head_arch,
+            use_layer_norm=use_layer_norm,
+            activation_fn=activation_fn,
+            regime_embed_dim=regime_embed_dim,
+            **extra_q_net_kwargs,
+        )

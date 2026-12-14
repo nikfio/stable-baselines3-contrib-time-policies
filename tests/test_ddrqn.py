@@ -1,5 +1,6 @@
 import os
 import pickle
+import tempfile
 import unittest
 from unittest.mock import patch
 import gymnasium as gym
@@ -9,7 +10,11 @@ import pytest
 import torch as th
 from sb3_contrib import DDRQN
 from sb3_contrib.ddrqn.buffers import RecurrentReplayBuffer
-from sb3_contrib.ddrqn.policies import TimeCnnLstmDdrqnPolicy
+from sb3_contrib.ddrqn.policies import (
+    CausalCnnLstmDdrqnPolicy,
+    MultiScaleTimeframeExtractor,
+    TimeCnnLstmDdrqnPolicy,
+)
 
 
 class Dummy3DEnv(gym.Env):
@@ -472,3 +477,124 @@ class TestRecurrentReplayBufferDevice(unittest.TestCase):
         self.assertEqual(model.replay_buffer.buffer_device, th.device("cpu"))
         self.assertTrue(model.replay_buffer.optimize_memory_usage)
         model.learn(total_timesteps=24)
+
+
+class TestCausalCnnLstmAndStackedExtractor(unittest.TestCase):
+    """
+    Unit tests for stacked conv_channels/dilations in
+    MultiScaleTimeframeExtractor and CausalCnnLstmDdrqnPolicy end-to-end
+    training, save/load, and causality.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.market_space = spaces.Box(
+            low=-10.0, high=10.0, shape=(5, 21, 16), dtype=np.float32
+        )
+        cls.dict_space = spaces.Dict({
+            "market": cls.market_space,
+            "regime": spaces.Box(
+                low=-5.0, high=5.0, shape=(6,), dtype=np.float32
+            ),
+            "portfolio": spaces.Box(
+                low=-5.0, high=5.0, shape=(5,), dtype=np.float32
+            ),
+        })
+
+    @classmethod
+    def tearDownClass(cls):
+        pass
+
+    def test_multiscale_extractor_stacked_channels_and_dilations(self):
+        ext = MultiScaleTimeframeExtractor(
+            observation_space=self.dict_space,
+            features_dim=64,
+            token_dim=48,
+            conv_channels=[16, 32, 48],
+            dilations=[1, 2, 4],
+            kernel_size=3,
+            timeframe_candle_counts=(1, 4, 16),
+        )
+        self.assertEqual(ext.conv_channels, (16, 32, 48))
+        self.assertEqual(ext.dilations, (1, 2, 4))
+        self.assertEqual(ext.num_scales, 3)
+
+        for stream in ext.streams:
+            self.assertEqual(stream.out_channels, 48)
+            self.assertEqual(stream.dilations, (1, 2, 4))
+
+        # Strict causality inside stream.net: perturbing future step t > k
+        # must not alter hidden states at steps <= k
+        x_a = th.randn(2, 5, 32)
+        x_b = x_a.clone()
+        x_b[:, :, 20:] += 50.0
+        h_a = ext.streams[0].net(x_a)
+        h_b = ext.streams[0].net(x_b)
+        self.assertTrue(th.allclose(h_a[:, :, :20], h_b[:, :, :20], atol=1e-5))
+
+        obs = {
+            "market": th.randn(3, 5, 21, 16),
+            "regime": th.randn(3, 6),
+            "portfolio": th.randn(3, 5),
+        }
+        tokens = ext.extract_scale_tokens(obs)
+        self.assertEqual(tuple(tokens.shape), (3, 3, 48))
+        out = ext(obs)
+        self.assertEqual(tuple(out.shape), (3, 64))
+
+        with self.assertRaises(ValueError):
+            MultiScaleTimeframeExtractor(
+                observation_space=self.market_space,
+                conv_channels=[16, 32, 48],
+                dilations=[1, 2],
+            )
+
+    def test_causal_cnn_lstm_policy_train_and_save_load(self):
+        env = DummyDict4ActionEnv()
+        model = DDRQN(
+            policy="CausalCnnLstmDdrqnPolicy",
+            env=env,
+            learning_rate=1e-3,
+            buffer_size=120,
+            learning_starts=12,
+            batch_size=4,
+            train_freq=4,
+            gradient_steps=1,
+            sequence_length=4,
+            burn_in_steps=2,
+            policy_kwargs={
+                "features_extractor_kwargs": {
+                    "conv_channels": [16, 32, 32],
+                    "dilations": [1, 2, 4],
+                    "token_dim": 32,
+                    "features_dim": 32,
+                    "timeframe_candle_counts": (2, 3),
+                },
+                "lstm_hidden_size": 32,
+                "n_lstm_layers": 1,
+                "val_head_arch": [32],
+                "adv_head_arch": [32],
+            },
+            device="cpu",
+            seed=19,
+        )
+        self.assertIsInstance(model.policy, CausalCnnLstmDdrqnPolicy)
+        self.assertIsInstance(
+            model.policy.q_net.features_extractor, MultiScaleTimeframeExtractor
+        )
+        model.learn(total_timesteps=28)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, "causal_cnn_lstm_ckpt")
+            model.save(save_path)
+            loaded = DDRQN.load(save_path, env=env, device="cpu")
+            self.assertIsInstance(loaded.policy, CausalCnnLstmDdrqnPolicy)
+            self.assertEqual(
+                loaded.policy.q_net.features_extractor.conv_channels,
+                (16, 32, 32),
+            )
+            obs, _ = env.reset()
+            action, state = loaded.predict(obs, deterministic=True)
+            self.assertIsNotNone(action)
+            self.assertEqual(len(state), 2)
+            self.assertEqual(tuple(state[0].shape), (1, 1, 32))

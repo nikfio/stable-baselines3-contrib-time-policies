@@ -23,6 +23,7 @@ from stable_baselines3.common.vec_env import VecEnv
 
 from sb3_contrib.ddrqn.buffers import RecurrentReplayBuffer
 from sb3_contrib.ddrqn.policies import (
+    CausalCnnLstmDdrqnPolicy,
     DdrqnFiLMPolicy,
     DdrqnGTrXLPolicy,
     DdrqnxLSTMPolicy,
@@ -69,6 +70,8 @@ class DDRQN(OffPolicyAlgorithm):
     """
     policy_aliases: ClassVar[dict[str, type[BasePolicy]]] = {
         "TimeCnnLstmDdrqnPolicy": TimeCnnLstmDdrqnPolicy,
+        "CausalCnnLstmDdrqnPolicy": CausalCnnLstmDdrqnPolicy,
+        "DdrqnCausalLstm": CausalCnnLstmDdrqnPolicy,
         "DdrqnFiLM": DdrqnFiLMPolicy,
         "DdrqnGTrXL": DdrqnGTrXLPolicy,
         "DdrqnxLSMT": DdrqnxLSTMPolicy,
@@ -117,10 +120,27 @@ class DDRQN(OffPolicyAlgorithm):
         policy_name = (
             policy if isinstance(policy, str) else getattr(policy, "__name__", str(policy))
         ).lower()
-        is_multiscale = any(tok in policy_name for tok in ("film", "gtrxl", "xlstm"))
-        conv_channels = float(
-            ((policy_kwargs or {}).get("features_extractor_kwargs") or {}).get("conv_channels", 64)
+        fe_cls = (policy_kwargs or {}).get("features_extractor_class")
+        fe_cls_name = (
+            fe_cls if isinstance(fe_cls, str) else getattr(fe_cls, "__name__", "")
+        ).lower()
+        is_multiscale = (
+            any(tok in policy_name for tok in ("film", "gtrxl", "xlstm", "causal"))
+            or "multiscaletimeframeextractor" in fe_cls_name
         )
+        raw_conv_ch = (
+            ((policy_kwargs or {}).get("features_extractor_kwargs") or {}).get(
+                "conv_channels", 64
+            )
+        )
+        if isinstance(raw_conv_ch, (list, tuple)):
+            conv_channels = (
+                float(max(int(c) for c in raw_conv_ch))
+                if len(raw_conv_ch) > 0
+                else 64.0
+            )
+        else:
+            conv_channels = float(raw_conv_ch)
         base_bptt_gb = (38.0 if is_multiscale else 20.0) * (max(1, int(batch_size)) / 64.0) * (max(1, seq_total) / 98.0)
         if is_multiscale:
             base_bptt_gb *= max(0.5, conv_channels / 64.0)
